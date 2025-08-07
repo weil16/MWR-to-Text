@@ -1,0 +1,6 @@
+*.pkl
+*.png
+*.txt
+*.csv
+.vscode/
+__pycache__/
