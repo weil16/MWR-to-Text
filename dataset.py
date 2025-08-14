@@ -16,6 +16,7 @@ def read_data(data_add):
     return pd.read_csv(data_add)
 
 
+# Multiple Class Task with Text Generation Task Dataset
 class MWRDataset(Dataset):
     def __init__(self, data, tokenizer, max_length=256, truncate=True, filtered=False, merged=False):
         self.df = data

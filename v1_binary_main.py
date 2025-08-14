@@ -19,15 +19,16 @@ from binary_dataset import BinaryDataset
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
-    confusion_matrix,
     roc_auc_score,
     precision_recall_curve,
     average_precision_score,
+    ConfusionMatrixDisplay,
 )
+import random
 
 
 class ModelEMA:
-    """模型指数移动平均类"""
+    """Model Exponential Moving Average class"""
 
     def __init__(self, model, decay=0.9999):
         self.ema = deepcopy(model).eval()
@@ -51,46 +52,47 @@ class Trainer:
         self.early_stop_counter = 0
         self.model_second_print = False
         self.model_first_print = False
-        # EMA初始化
+
+        # EMA initialization
         if args.ema_decay > 0:
             self.ema = ModelEMA(model, args.ema_decay)
         else:
             self.ema = None
 
-        # 梯度累积
+        # Gradient accumulation
         self.accumulation_steps = args.accumulation_steps
 
         self.cls_loss = FocalLoss()
 
-        # 学习率查找器相关
+        # Learning rate finder related
         self.lr_find_enabled = args.lr_find
         self.lr_find_results = []
 
-        # 分布式训练初始化
+        # Distributed training initialization
         if args.distributed:
             self._init_distributed()
         else:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        # 模型设置
+        # Model setup
         self.model = model.to(self.device)
         if args.distributed:
             self.model = DDP(self.model, device_ids=[args.local_rank])
 
-        # 数据加载
+        # Data loading
         self._init_dataloaders(train_dataset, val_dataset)
 
-        # 优化器
+        # Optimizer
         self._init_optimizer()
 
-        # 混合精度训练
+        # Mixed precision training
         self.scaler = torch.amp.GradScaler(enabled=args.fp16)
 
-        # 损失函数
+        # Loss function
         if self.lr_find_enabled:
             self.lr_find()
 
-        # 学习率调度
+        # Learning rate scheduler
         self._init_scheduler()
 
         # TensorBoard
@@ -101,15 +103,15 @@ class Trainer:
         if self.is_main_process:
             self.writer = SummaryWriter(log_dir=args.log_dir)
 
-        # 早停机制
+        # Early stopping mechanism
         self.early_stop = False
 
-        # 加载检查点
+        # Load checkpoint
         if args.resume:
             self._load_checkpoint(args.resume)
 
     def _init_distributed(self):
-        """初始化分布式训练"""
+        """Initialize distributed training"""
         dist.init_process_group(backend="nccl")
         self.local_rank = args.local_rank
         self.device = torch.device(f"cuda:{self.local_rank}")
@@ -118,7 +120,7 @@ class Trainer:
         self.is_main_process = self.local_rank == 0
 
     def _init_dataloaders(self, train_dataset, val_dataset):
-        """初始化数据加载器"""
+        """Initialize data loaders"""
         if self.args.distributed:
             train_sampler = DistributedSampler(train_dataset, num_replicas=self.world_size, rank=self.local_rank)
         else:
@@ -141,18 +143,18 @@ class Trainer:
                 self.val_loader = None
 
     def _init_optimizer(self):
-        """初始化优化器"""
+        """Initialize optimizer"""
         params = self.model.parameters()
 
-        # 如果处于学习率查找模式，暂时关闭weight decay
+        # If in learning rate find mode, temporarily disable weight decay
         if self.lr_find_enabled:
             if self.args.optimizer == "adamw":
                 self.optimizer = optim.AdamW(params, lr=self.args.lr, weight_decay=0)
 
             if self.args.optimizer == "adam":
-                self.optimizer = optim.Adam(params, lr=self.args.lr, weight_decay=0)  # 禁用weight decay
+                self.optimizer = optim.Adam(params, lr=self.args.lr, weight_decay=0)  # Disable weight decay
             elif self.args.optimizer == "sgd":
-                self.optimizer = optim.SGD(params, lr=self.args.lr, momentum=0.9, weight_decay=0)  # 禁用weight decay
+                self.optimizer = optim.SGD(params, lr=self.args.lr, momentum=0.9, weight_decay=0)  # Disable weight decay
 
         else:
             if self.args.optimizer == "adamw":
@@ -163,49 +165,49 @@ class Trainer:
                 self.optimizer = optim.SGD(params, lr=self.args.lr, momentum=0.9, weight_decay=self.args.weight_decay)
 
     def lr_find(self, end_lr=5e-4):
-        """学习率查找器实现"""
+        """Learning rate finder implementation"""
         self.model.train()
         losses = []
         lrs = []
 
-        # 保存原始状态
+        # Save original state
         orig_state = deepcopy(self.model.state_dict())
         orig_optimizer = deepcopy(self.optimizer.state_dict())
 
         num_iter = len(self.train_loader) / self.accumulation_steps
 
-        # 设置学习率指数增长
+        # Set learning rate exponential growth
         gamma = (end_lr / self.args.lr) ** (1 / num_iter)
 
         pbar = tqdm(self.train_loader, desc="LR Find")
         for batch_idx, (features, label) in enumerate(pbar):
             features, label = features.to(self.device), label.to(self.device)
 
-            # 前向传播
+            # Forward pass
             with torch.amp.autocast(enabled=self.args.fp16, device_type="cuda" if torch.cuda.is_available() else "cpu"):
                 cls_res = self.model(features)
                 cls_loss = self.cls_loss(cls_res.view(-1, self.model.num_classes), label.view(-1))
                 loss = cls_loss / self.accumulation_steps
 
-            # 反向传播
+            # Backward pass
             self.scaler.scale(loss).backward()
 
-            # 梯度累积
+            # Gradient accumulation
             if (batch_idx + 1) % self.accumulation_steps == 0:
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.optimizer.zero_grad()
 
-                # 记录学习率和损失
+                # Record learning rate and loss
                 lr = self.optimizer.param_groups[0]["lr"]
                 losses.append(loss.item() * self.accumulation_steps)
                 lrs.append(lr)
 
-                # 更新进度条
+                # Update progress bar
                 pbar.update(1)
                 pbar.set_postfix({"lr": f"{lr:.2e}", "loss": f"{losses[-1]:.2f}"})
 
-                # 指数增加学习率
+                # Exponentially increase learning rate
                 self.optimizer.param_groups[0]["lr"] *= gamma
 
         pbar.close()
@@ -214,13 +216,13 @@ class Trainer:
         min_index = losses_.argmax().item()
         min_lr = lrs[min_index]
         print(f"Min LR is: {str(min_lr)}")
-        # 恢复原始状态
+        # Restore original state
         self.model.load_state_dict(orig_state)
         self.optimizer.load_state_dict(orig_optimizer)
         for param in self.optimizer.param_groups:
             param["lr"] = min_lr
 
-        # 绘制结果
+        # Plot results
         plt.figure()
         plt.plot(lrs, losses)
         plt.xscale("log")
@@ -230,7 +232,7 @@ class Trainer:
         return lrs, losses
 
     def _init_scheduler(self):
-        """初始化学习率调度器"""
+        """Initialize learning rate scheduler"""
         if self.args.scheduler == "cosine":
             self.scheduler = CosineAnnealingLR(self.optimizer, T_max=self.args.epochs)
         elif self.args.scheduler == "step":
@@ -246,14 +248,14 @@ class Trainer:
             self.warmup_scheduler = None
 
     def _adjust_learning_rate(self, epoch):
-        """调整学习率"""
+        """Adjust learning rate"""
         if epoch < self.args.warmup_epochs and self.warmup_scheduler:
             self.warmup_scheduler.step()
         elif self.scheduler:
             self.scheduler.step()
 
     def _save_checkpoint(self, epoch, is_best=False, is_last=False):
-        """保存检查点"""
+        """Save checkpoint"""
         if not self.is_main_process:
             return
 
@@ -275,7 +277,7 @@ class Trainer:
             torch.save(state, os.path.join(self.args.checkpoint_dir, "model_best.pth"))
 
     def _load_checkpoint(self, checkpoint_path):
-        """加载检查点"""
+        """Load checkpoint"""
         if self.is_main_process:
             print(f"=> Loading checkpoint '{checkpoint_path}'")
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
@@ -291,7 +293,7 @@ class Trainer:
         self.epoch = checkpoint["epoch"] + 1
 
     def _log_metrics(self, metrics, epoch):
-        """记录TensorBoard指标"""
+        """Log TensorBoard metrics"""
         if not self.is_main_process:
             return
 
@@ -315,31 +317,31 @@ class Trainer:
                 cls_loss = self.cls_loss(cls_res.view(-1, self.model.num_classes), label.view(-1))
                 loss = cls_loss / self.accumulation_steps
 
-            # 反向传播
+            # Backward pass
             self.scaler.scale(loss).backward()
 
             if (batch_idx + 1) % self.accumulation_steps == 0:
-                # 梯度裁剪（可选）
+                # Gradient clipping (optional)
                 if self.args.max_grad_norm > 0:
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.max_grad_norm)
 
-                # 更新参数
+                # Update parameters
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.optimizer.zero_grad()
                 accumulated_steps += 1
 
-                # 更新EMA
+                # Update EMA
                 if self.ema:
                     self.ema.update(deepcopy(self.model).cpu())
 
-                # 统计信息
+                # Statistics
                 total_loss += loss.item() * self.accumulation_steps
 
                 pbar.set_postfix({"loss": f"{total_loss/(batch_idx + 1):.3f}"})
 
-            # 分布式训练同步指标
+            # Distributed training sync metrics
             if self.args.distributed:
                 total_loss = torch.tensor(total_loss).to(self.device)
                 dist.all_reduce(total_loss, op=dist.ReduceOp.SUM)
@@ -379,6 +381,22 @@ class Trainer:
                     cls_pre.extend(cls_pred.cpu().numpy())
                     cls_lab.extend(label.cpu().numpy())
                 total_loss += loss.item()
+
+        conf_cls_pre = np.array(cls_pre)
+        conf_cls_lab = np.array(cls_lab)
+
+        disp = ConfusionMatrixDisplay.from_predictions(
+            conf_cls_lab,
+            conf_cls_pre,
+            display_labels=["neg (0)", "pos (1)"],
+            cmap="Blues",
+            colorbar=True,
+            normalize=None,
+        )
+        disp.ax_.set_title("Binary Confusion Matrix")
+        disp.figure_.savefig("confusion_matrix.png", dpi=300, bbox_inches="tight")
+        plt.close()
+
         if self.model.num_classes is not None:
             acc = accuracy_score(cls_lab, cls_pre)
             f1 = f1_score(cls_lab, cls_pre, average="weighted")
@@ -403,7 +421,7 @@ class Trainer:
         else:
             acc = 0
             f1 = 0
-        # 分布式训练同步指标
+        # Distributed training sync metrics
         if self.args.distributed:
             total_loss = torch.tensor(total_loss).to(self.device)
             dist.all_reduce(total_loss, op=dist.ReduceOp.SUM)
@@ -412,11 +430,11 @@ class Trainer:
         return total_loss / len(self.val_loader), acc, f1, auc
 
     def check_early_stop(self, current_metric):
-        """早停机制检查"""
+        """Early stopping mechanism check"""
         if current_metric > self.best_metric:
             self.best_metric = current_metric
             self.early_stop_counter = 0
-            return True  # 有提升
+            return True  # Improvement
         else:
             self.early_stop_counter += 1
             if self.early_stop_counter >= self.args.patience:
@@ -431,42 +449,42 @@ class Trainer:
         for epoch in range(self.epoch, self.args.epochs):
             self.epoch = epoch
 
-            # 调整学习率
+            # Adjust learning rate
             self._adjust_learning_rate(epoch)
 
-            # 训练
+            # Training
             train_loss = self.train_epoch(epoch)
             metrics = {}
 
-            # 验证
-            val_loss, cls_acc, cls_f1 = self.validate()
+            # Validation
+            val_loss, cls_acc, cls_f1, cls_auc = self.validate()
 
-            # 记录指标
+            # Log metrics
             if self.is_main_process:
                 metrics["Val/Loss"] = val_loss
                 metrics["Train/Loss"] = train_loss
                 metrics["Val/Accuracy"] = cls_acc
                 metrics["Val/F1"] = cls_f1
+                metrics["Val/AUC"] = cls_auc
                 metrics["LearningRate"] = self.optimizer.param_groups[0]["lr"]
 
                 self._log_metrics(metrics, epoch)
 
-                # 保存检查点
+                # Save checkpoint
                 if epoch % self.args.save_interval == 0:
                     self._save_checkpoint(epoch)
 
-                # 早停检查
+                # Early stopping check
                 improved = self.check_early_stop(cls_acc)
                 if improved:
                     self._save_checkpoint(epoch, is_best=True)
 
-                # 打印日志
-
+                # Print logs
                 print(
                     f"Epoch {epoch+1}: "
                     f"Train Loss: {train_loss:.4f} | "
                     f"Val Loss: {val_loss:.4f} | "
-                    f"Cls F1: {metrics['Val/F1']:.4f} Cls Acc: {metrics['Val/Accuracy']:.4f} | "
+                    f"Cls F1: {metrics['Val/F1']:.4f} Cls Acc: {metrics['Val/Accuracy']:.4f} Cls AUC: {metrics['Val/AUC']:.4f} | "
                     f"LR: {self.optimizer.param_groups[0]['lr']:.6f}"
                 )
 
@@ -482,24 +500,21 @@ class Trainer:
 
 
 def set_seed(seed=42):
-    """设置所有随机数生成器的种子以确保可重复性"""
-    # Python内置随机模块
-    import random
-
+    """Set seed for all random number generators to ensure reproducibility"""
     random.seed(seed)
 
-    # NumPy随机模块
+    # NumPy random module
     np.random.seed(seed)
 
-    # PyTorch随机模块 (CPU和GPU)
+    # PyTorch random module (CPU and GPU)
     torch.manual_seed(seed)
 
-    # 如果使用CUDA (GPU)
+    # If using CUDA (GPU)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)  # 多GPU情况
+        torch.cuda.manual_seed_all(seed)  # Multi-GPU case
 
-        # 启用确定性算法 (会降低性能但保证结果可复现)
+        # Enable deterministic algorithms (may reduce performance but ensures reproducibility)
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 
@@ -509,20 +524,20 @@ def create_data_splits(dataset, train_ratio=0.8, train_seed=123, val_seed=456):
     train_size = int(train_ratio * total_size)
     val_size = total_size - train_size
 
-    # 使用第一个随机种子创建训练索引
+    # Use first random seed to create training indices
     with torch.random.fork_rng():
         torch.manual_seed(train_seed)
         train_indices = torch.randperm(total_size)[:train_size]
 
-    # 使用第二个随机种子创建验证索引（从剩余数据中）
+    # Use second random seed to create validation indices (from remaining data)
     with torch.random.fork_rng():
         torch.manual_seed(val_seed)
-        # 获取非训练集索引
+        # Get non-training indices
         remaining_indices = torch.tensor([i for i in range(total_size) if i not in train_indices])
-        # 打乱剩余索引并选择验证集
+        # Shuffle remaining indices and select validation set
         val_indices = remaining_indices[torch.randperm(len(remaining_indices))][:val_size]
 
-    # 创建子集
+    # Create subsets
     train_subset = Subset(dataset, train_indices.tolist())
     val_subset = Subset(dataset, val_indices.tolist())
 
@@ -531,57 +546,56 @@ def create_data_splits(dataset, train_ratio=0.8, train_seed=123, val_seed=456):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    # 基础训练参数
+    # Basic training parameters
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--weight_decay", type=float, default=5e-4)
     parser.add_argument("--workers", type=int, default=8)
 
-    # 系统设置
+    # System settings
     parser.add_argument("--fp16", action="store_true", help="Enable mixed precision training")
     parser.add_argument("--distributed", action="store_true", help="Enable distributed training")
     parser.add_argument("--local_rank", type=int, default=0)
 
-    # 优化器设置
+    # Optimizer settings
     parser.add_argument("--optimizer", choices=["adam", "sgd", "adamw"], default="adamw")
 
-    # 学习率策略
+    # Learning rate policy
     parser.add_argument("--scheduler", choices=["cosine", "step", None], default="cosine")
     parser.add_argument("--step_size", type=int, default=30)
     parser.add_argument("--gamma", type=float, default=0.1)
     parser.add_argument("--warmup_epochs", type=int, default=0)
 
-    # 检查点和日志
-    parser.add_argument("--checkpoint_dir", type=str, default="v1_30_only_binary_task")
-    parser.add_argument("--log_dir", type=str, default="v1_30_only_binary_task")
+    # Checkpoint and logging
+    parser.add_argument("--checkpoint_dir", type=str, default="v1_31_only_binary_task")
+    parser.add_argument("--log_dir", type=str, default="v1_31_only_binary_task")
     parser.add_argument("--save_interval", type=int, default=10)
     parser.add_argument(
         "--resume",
         type=str,
-        default="v1_30_only_binary_task/model_best.pth",
+        default="",
     )
 
-    # 早停机制
+    # Early stopping mechanism
     parser.add_argument("--patience", type=int, default=50, help="Early stopping patience")
 
-    # 启用EMA
+    # Enable EMA
     parser.add_argument("--ema-decay", type=float, default=0, help="EMA decay rate")
-    # 启用梯度累积
+    # Enable gradient accumulation
     parser.add_argument("--accumulation-steps", type=int, default=1, help="Gradient accumulation steps")
-    # 设定最大梯度
+    # Set maximum gradient
     parser.add_argument("--max-grad-norm", type=float, default=0.0, help="Gradient clipping norm")
-    # 启用初始lr find策略
+    # Enable initial lr find strategy
     parser.add_argument("--lr-find", action="store_true", help="Enable learning rate finder")
-    # 启用EMA模型进行评估
+    # Enable EMA model for evaluation
     parser.add_argument("--ema-eval", action="store_true", help="Use EMA model for evaluation")
 
-    # 模型初始化超参数
-    parser.add_argument("--model-path", type=str, default="F:/huddging_face_model/t5-small")
+    # Model initialization hyperparameters
     parser.add_argument("--num-classes", type=int, default=2)
 
-    # 数据根目录所在位置及参与训练与评估的数据集名称
-    parser.add_argument("--data-add", type=str, default="F:/T5_fintune_set/mwr_processed.csv")
+    # Data root directory location and dataset names for training and evaluation
+    parser.add_argument("--data-add", type=str, default="F:/T5_fintune_set/mwr_bincls_processed.csv")
 
     args = parser.parse_args()
 
@@ -597,7 +611,7 @@ if __name__ == "__main__":
     if args.resume:
         args.resume = prefix + "/" + args.resume
 
-    # 创建输出目录
+    # Create output directories
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     os.makedirs(args.log_dir, exist_ok=True)
 

@@ -1,6 +1,7 @@
 from torch import nn
 
 
+# Binary Task Model
 class Classifier(nn.Module):
     def __init__(self, input_dim, hidden_dims, output_dims):
         super().__init__()

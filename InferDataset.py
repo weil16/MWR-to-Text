@@ -2,12 +2,12 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 from transformers import T5Tokenizer
 import pandas as pd
+from torch.nn.utils.rnn import pad_sequence
 import random
 import numpy as np
 from sklearn import feature_selection
 import pickle as pkl
 from os import path as osp
-from dataset import collate_fn
 from reg_process import FEAT_COLUMNS
 
 FEAT_COLUMNS = FEAT_COLUMNS[1:]
@@ -18,6 +18,7 @@ def read_data(data_add):
     return pd.read_csv(data_add)
 
 
+# Multiple Task include Binary Classifier, Multiple Classifier and Text Generation Task Dataset
 class InferMWRDataset(Dataset):
     def __init__(self, data, tokenizer, max_length=256, truncate=True, filtered=False, merged=False):
         self.df = data
@@ -253,6 +254,25 @@ class InferMWRDataset(Dataset):
             + "Please provide a relevant diagnosis based on the above temperature data."
         )
         return input_text
+
+
+def collate_fn(batch):
+    features, label, inp_token, trg_token, inp_token_mask = zip(*batch)
+    features = torch.stack(features, dim=0)
+    label = torch.stack(label, dim=0)
+
+    inp_padded = pad_sequence(inp_token, batch_first=True, padding_value=0)
+    trg_padded = pad_sequence(trg_token, batch_first=True, padding_value=0)
+
+    inp_masks = (inp_padded != 0).float()
+    trg_masks = (trg_padded != 0).float()
+
+    batch_token_mask = torch.zeros_like(inp_padded)
+    for i in range(inp_padded.shape[0]):
+        sing_token_mask = inp_token_mask[i]
+        batch_token_mask[i, : sing_token_mask.shape[0]] = sing_token_mask
+
+    return features, label, inp_padded, inp_masks, trg_padded, trg_masks, batch_token_mask
 
 
 if __name__ == "__main__":

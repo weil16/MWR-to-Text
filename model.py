@@ -76,6 +76,7 @@ class FocalLoss(nn.Module):
         return loss.mean()
 
 
+# Text Generation Model with Multiple Classifier
 class MWRModel(nn.Module):
     def __init__(
         self,
@@ -91,7 +92,7 @@ class MWRModel(nn.Module):
         encoder_fintune=False,
         temp_size=None,
         num_classes=None,
-        num_features=67,
+        num_features=213,
         single_classifer=True,
         tokenizer=None,
     ):  # 73
@@ -106,6 +107,8 @@ class MWRModel(nn.Module):
 
         self.tokenizer = tokenizer
         self.num_classes = num_classes
+        # single_classifier represent an independent classifier
+        # num_classes serves as a switch to enable or disable multi-class classification.
         if num_classes is not None:
             if single_classifer:
                 self.classifier = Classifier(num_features, self.embedding_dim // 2, self.embedding_dim)
@@ -116,11 +119,12 @@ class MWRModel(nn.Module):
         self.single_classifer = single_classifer
 
         self.temp_size = temp_size
+        # temp_size indicates the number of embedding tokens when inputting temperature numerical features.
         if temp_size is not None:
             self.feat_embedding = nn.Embedding(temp_size, self.embedding_dim)
         else:
             self.feat_embedding = InPutMLP(input_dim, self.embedding_dim, mlp_nums=mlp_nums)
-
+        # Freeze all T5 parameters and perform inference using the pre-trained weights.
         if freeze:
             for param in self.pretrained_model.parameters():
                 param.requires_grad = False
@@ -133,14 +137,13 @@ class MWRModel(nn.Module):
                 for param in self.pretrained_model.encoder.parameters():
                     param.requires_grad = False
 
-        # for name, param in self.named_parameters():
-        #     print(f'{name}： {param.requires_grad}')
         orig_emb = self.pretrained_model.shared.weight.data  # [vocab_size, d_model]
         self.mean, self.std = orig_emb.mean().item(), orig_emb.std().item()
         self.bias_init = orig_emb.mean(dim=0)
         self._init_weights()
         self.loss = nn.CrossEntropyLoss()
 
+    # apply_lora constructs the LoRA (Low-Rank Adaptation) matrices.
     def apply_lora(self, r=128, lora_alpha=512, lora_dropout=0.05, target_modules=["q", "v", "wi", "wo"]):
         peft_config = LoraConfig(
             task_type=TaskType.SEQ_2_SEQ_LM,
@@ -257,6 +260,7 @@ class MWRModel(nn.Module):
         else:
             return (loss, logits, cls_res if self.num_classes is not None else None)
 
+    # eval_forward is the forward propagation function used during inference, including rule-based preprocessing based on the multi-class results.
     def eval_forward(self, features, input_ids, attention_mask, token_mask):
         if self.merged:
             feature_embedding = self.feat_embedding(features)
@@ -313,7 +317,7 @@ class MWRModel(nn.Module):
                     cls_hidden = self.classifier(features)
                     cls_res = self.cls_head(cls_hidden)
                     cls_pred = torch.argmax(cls_res, dim=-1).item()
-
+                    # Set the decoder prefix
                     cls_text = {
                         0: "There is no change between two glands, ",
                         1: "The temperature on the surface is moderately elevated, ",

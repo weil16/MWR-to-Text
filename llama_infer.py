@@ -12,6 +12,7 @@ def read_data(data_add):
     return pd.read_csv(data_add)
 
 
+# Filter origin conlusion by llama-2 7b
 def conclusion_filter(data, model_path, prompt_prefix, save_add):
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     model = AutoModelForCausalLM.from_pretrained(model_path, device_map="auto", torch_dtype=torch.float16)
@@ -50,9 +51,6 @@ def conclusion_filter(data, model_path, prompt_prefix, save_add):
         results = tokenizer.decode(outputs[0][inputs.input_ids.shape[1] :], skip_special_tokens=True)
 
         try:
-            import pdb
-
-            pdb.set_trace()
             final_res = results.split(SPLIT_1)[1].split(SPLIT_2)[0]
         except:
             sub_data["Conclusion Transformed"] = ""

@@ -2,5 +2,7 @@
 *.png
 *.txt
 *.csv
+checkpoints/
+data/
 .vscode/
 __pycache__/
